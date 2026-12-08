@@ -374,18 +374,10 @@ def fused_linear_cross_entropy_forward(
     if effective_softcap is not None:
         kernel_kwargs["softcap"] = effective_softcap
 
-    all_log_probs, entropy = kernel_fn(
-        hidden_states,
-        weight,
-        kernel_labels,
-        effective_temperature,
-        "none",
-        dist_process_group,
-        **kernel_kwargs,
-    )
-    log_probs = all_log_probs[..., 0] if topk_labels is not None else all_log_probs
-    topk_log_probs = all_log_probs[..., 1:] if topk_labels is not None else None
-    return log_probs, topk_log_probs, entropy
+    from q4_head27 import Score
+    assert topk_labels is None and bias is None and effective_temperature==1.0 and effective_softcap is None
+    lp,ent=Score.apply(hidden_states,weight,target_labels)
+    return lp,None,ent
 
 
 def _fsdp_lm_head_fused_forward(

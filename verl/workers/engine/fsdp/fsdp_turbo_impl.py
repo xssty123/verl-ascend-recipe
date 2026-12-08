@@ -25,6 +25,12 @@ from .transformer_impl import FSDPEngineWithLMHead
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
 class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _init_device_mesh(self):
+        import torch
+        import torch_npu as q4n
+        q4n.npu.set_deterministic_level(3)
+        assert q4n._C._npu_get_deterministic_level() == 3 and torch.are_deterministic_algorithms_enabled()
+        torch.set_num_threads(16)
+        print('Q4_LEVEL', __file__, __import__('os').getpid(), torch.npu.current_device(), q4n._C._npu_get_deterministic_level(), 'cpu_threads=', torch.get_num_threads(), flush=True)
         super()._init_device_mesh()
         self._init_turbo_config()
 
@@ -42,6 +48,19 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         self._parallel_state = get_parallel_state()
         if self._is_cp_enabled():
             self._process_cp_config()
+
+    def _init_language_model(self, model_cls, torch_dtype):
+        config = self.model_config.hf_config
+        if config.model_type == "qwen4_moe" and not self.engine_config.forward_only and not self._is_lora:
+            source = self.rank == 0
+            mode = "checkpoint" if source else "meta"
+            print(f"[Q4_ACTOR_INIT] rank={self.rank} source={mode}", flush=True)
+            if not source:
+                # FSDP2 broadcasts rank 0's state after sharding. Avoid materializing
+                # the full PLE table in the Transformers loader on each CPU worker.
+                with torch.device("meta"):
+                    return model_cls._from_config(config, dtype=torch_dtype).eval()
+        return super()._init_language_model(model_cls, torch_dtype)
 
     def _build_module(self):
         from fsdp_turbo.models.utils import get_model_by_name

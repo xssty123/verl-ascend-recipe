@@ -1649,6 +1649,8 @@ class PPOTrainer(ABC):
 
         # 4. calculate rollout vs actor logprobs diff
         if self.config.actor_rollout_ref.rollout.calculate_log_probs:
+            from q4_accept34 import capture
+            capture(data.batch['rollout_log_probs'],data.batch['old_log_probs'],data.batch['response_mask'],'old',data.batch['responses'],int(self.global_steps))
             metrics.update(calculate_debug_metrics(data))
 
         return batch
