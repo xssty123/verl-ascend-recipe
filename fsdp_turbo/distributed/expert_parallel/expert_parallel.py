@@ -252,6 +252,9 @@ def get_experts_forward_fn(
             result[nonpad_indices, :] = hidden_states
             result[pad_indices, :] = pad_hidden_states
             hidden_states = result
+        if hidden_states.shape[-1]==4*hidden_dim:
+            assert not SKIP_MOE_PAD_TOKENS
+            return hidden_states.view(*hidden_states_shape[:-1],4*hidden_dim)
         return hidden_states.view(*hidden_states_shape)
 
     def get_dispatch_experts_forward_fn(dispatch_fn):

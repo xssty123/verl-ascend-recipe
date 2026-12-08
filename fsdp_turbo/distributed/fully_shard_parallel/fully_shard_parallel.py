@@ -55,7 +55,7 @@ def fully_shard_parallel_modules(
     for module, plan in fsdp_modules.items():
         module_config = config.copy()
         module_config.update(plan)
-        if getattr(module, "_fsdp_turbo_chunk_loss_head", False):
+        if module is getattr(model,"lm_head",None) or getattr(module, "_fsdp_turbo_chunk_loss_head", False):
             # This head returns an FP32 loss sum rather than BF16 logits.
             # Keep the scalar in FP32 until normalization outside the head.
             policy = module_config['mp_policy']
@@ -67,6 +67,10 @@ def fully_shard_parallel_modules(
             )
         hook_module = find_hook_module(module, hook_modules)
         fully_shard_fn(module, hook_module=hook_module, **module_config)
+    if hasattr(model,'lm_head'):
+        from dataclasses import replace
+        config['mp_policy']=replace(config['mp_policy'],output_dtype=None)
+        print('Q4_KEEP_SCORES',type(model),config['mp_policy'],flush=True)
     fully_shard_fn(model, **config)
     if ignored_modules and fsdp_mesh.device_type != "cpu":
         device = torch.device(f"{fsdp_mesh.device_type}:{torch.accelerator.current_device_index()}")

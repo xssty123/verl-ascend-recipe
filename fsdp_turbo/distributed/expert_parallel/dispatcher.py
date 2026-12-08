@@ -231,22 +231,16 @@ def all2all_experts_forward_fn(
     if ep_balance_strategy is not None:
         gate_up_weights = ep_balance.prepare_gate_up(gate_up_weights, down_weights)
 
-    hidden_states = experts_computation(
-        hidden_states,
-        permute_indices[0],
-        gate_up_weights,
-        down_weights,
-        fused,
-        act_fn=act_fn,
-        act_limit=act_limit,
-        act_alpha=act_alpha,
-        ep_balance=ep_balance if ep_balance_strategy is not None else None,
-        quant_config=quant_config,
-        weight_owner=expert_module,
-    )
-
-    hidden_states = alltoall_combine(ep_group, hidden_states, top_k_weights, unpermute_indices, split_sizes, fused)
-
+    assert ep_balance_strategy is None and quant_config is None
+    split=permute_indices[0]
+    if hidden_states.shape[0]:
+        gu=grouped_matmul(hidden_states,split,gate_up_weights,use_eager=not fused)
+        z=swiglu(gu,dim=-1,fused=fused)
+        pieces=[grouped_matmul(t.contiguous(),split,weight.contiguous(),use_eager=not fused) for t,weight in zip(z.chunk(4,-1),down_weights.chunk(4,-1))]
+    else:
+        g,u=torch.nn.functional.linear(hidden_states,gate_up_weights[0]).chunk(2,-1)
+        pieces=[torch.nn.functional.linear(t,v) for t,v in zip((g*u).chunk(4,-1),down_weights[0].chunk(4,-1))]
+    hidden_states=alltoall_combine(ep_group,torch.cat(pieces,dim=-1),top_k_weights,unpermute_indices,split_sizes,fused)
     if expert_module is not None:
         record_last_expert_a2a_event(expert_module, torch.accelerator.current_stream().record_event())
     return hidden_states

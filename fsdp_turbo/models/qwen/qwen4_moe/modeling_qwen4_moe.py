@@ -535,120 +535,11 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
         b = self.in_proj_b(hidden_states)
         a = self.in_proj_a(hidden_states)
 
-        mixed_qkv = causal_conv1d_forward(
-            self.conv1d,
-            mixed_qkv,
-            cache,
-            self.layer_idx,
-            activation=self.activation,
-            **kwargs,
-        )
-
-        mixed_qkv = mixed_qkv.transpose(1, 2)
-        query, key, value = torch.split(
-            mixed_qkv,
-            [
-                self.key_dim,
-                self.key_dim,
-                self.value_dim,
-            ],
-            dim=-1,
-        )
-
-        query = query.reshape(batch_size, seq_len, -1, self.head_k_dim)
-        key = key.reshape(batch_size, seq_len, -1, self.head_k_dim)
-        value = value.reshape(batch_size, seq_len, -1, self.head_v_dim)
-
-        beta = b.sigmoid()
-        # If the model is loaded in fp16, without the .float() here, A might be -inf
-        g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
-
-        if recurrent_state is not None and seq_len == 1:
-            core_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
-                query,
-                key,
-                value,
-                g=g,
-                beta=beta,
-                initial_state=recurrent_state,
-                output_final_state=cache is not None,
-                use_qk_l2norm_in_kernel=True,
-                cu_seqlens=kwargs.pop("cu_seq_lens_q", None),
-                **kwargs,
-            )
-        else:
-            num_intermediate_recurrent_states = (
-                cache.get_recurrent_states_to_keep(self.layer_idx) if cache is not None else 0
-            )
-            # Cannot be more than the number of tokens
-            num_intermediate_recurrent_states = min(num_intermediate_recurrent_states, seq_len)
-            # Split the inputs to retain the last num_intermediate_recurrent_states.
-            effective_sequence_length = seq_len - num_intermediate_recurrent_states
-            chunked_query, sequential_query = torch.tensor_split(query, [effective_sequence_length], dim=1)
-            chunked_key, sequential_key = torch.tensor_split(key, [effective_sequence_length], dim=1)
-            chunked_value, sequential_value = torch.tensor_split(value, [effective_sequence_length], dim=1)
-            chunked_beta, sequential_beta = torch.tensor_split(beta, [effective_sequence_length], dim=1)
-            chunked_g, sequential_g = torch.tensor_split(g, [effective_sequence_length], dim=1)
-
-            all_outputs = []
-            # First, perform the fast chunked computation
-            chunked_attn_out, chunked_last_recurrent_state = torch_chunk_gated_delta_rule(
-                chunked_query,
-                chunked_key,
-                chunked_value,
-                g=chunked_g,
-                beta=chunked_beta,
-                initial_state=recurrent_state,
-                output_final_state=cache is not None,
-                use_qk_l2norm_in_kernel=True,
-                cu_seqlens=kwargs.pop("cu_seq_lens_q", None),
-                **kwargs,
-            )
-            all_outputs.append(chunked_attn_out)
-            # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
-            intermediate_recurrent_states = []
-            # Keep the state at the chunked/recurrent boundary to allow rolling back all sequential tokens
-            if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
-                intermediate_recurrent_states.append(chunked_last_recurrent_state)
-            last_recurrent_state = chunked_last_recurrent_state
-            for i in range(num_intermediate_recurrent_states):
-                local_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
-                    sequential_query[:, i : i + 1, ...],
-                    sequential_key[:, i : i + 1, ...],
-                    sequential_value[:, i : i + 1, ...],
-                    g=sequential_g[:, i : i + 1, ...],
-                    beta=sequential_beta[:, i : i + 1, ...],
-                    initial_state=last_recurrent_state,
-                    output_final_state=True,
-                    use_qk_l2norm_in_kernel=True,
-                    **kwargs,
-                )
-                # Combine them
-                all_outputs.append(local_attn_out)
-                intermediate_recurrent_states.append(last_recurrent_state)
-
-            # Cat all outputs
-            core_attn_out = torch.cat(all_outputs, dim=1)
-
-            # In case we needed intermediate states, we return them, otherwise the last one is the chunked one
-            last_recurrent_state = (
-                intermediate_recurrent_states
-                if len(intermediate_recurrent_states) > 0
-                else chunked_last_recurrent_state
-            )
-
-        # Update cache
-        if cache is not None:
-            cache.update_recurrent_state(last_recurrent_state, self.layer_idx)
-
-        # reshape input data into 2D tensor
-        core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
-        z = z.reshape(-1, self.head_v_dim)
-        core_attn_out = self.norm(core_attn_out, z)
-        core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
-
-        output = self.out_proj(core_attn_out)
-        return output
+        from q4_gdn27 import gdn
+        assert batch_size==1 and cache is None
+        core=gdn(mixed_qkv.transpose(1,2)[0].contiguous(),self.conv1d.weight.squeeze(1).t().contiguous(),a,b,z,self.A_log,self.dt_bias,self.norm.weight,self.layer_norm_epsilon,self.num_k_heads,self.num_v_heads,self.layer_idx)
+        parts=[F.linear(u.contiguous(),v.contiguous()) for u,v in zip(core.chunk(4,-1),self.out_proj.weight.chunk(4,1))]
+        return (parts[0]+parts[2])+(parts[1]+parts[3])
 
 
 class Qwen4MoeTextMLP(nn.Module):
@@ -718,13 +609,10 @@ class Qwen4MoeTextTopKRouter(nn.Module):
 
     def forward(self, hidden_states):
         hidden_states = hidden_states.reshape(-1, self.hidden_dim)
-        router_logits = F.linear(hidden_states, self.weight)  # (seq_len, num_experts)
-        router_probs = torch.nn.functional.softmax(router_logits, dtype=torch.float, dim=-1)
-        router_top_value, router_indices = torch.topk(router_probs, self.top_k, dim=-1)  # (seq_len, top_k)
-        if self.norm_topk_prob:
-            router_top_value /= router_top_value.sum(dim=-1, keepdim=True)
-        router_top_value = router_top_value.to(router_logits.dtype)
-        router_scores = router_top_value
+        from q4_grad27 import Router
+        assert self.norm_topk_prob
+        with torch.autocast('npu',enabled=False):
+            router_logits,router_scores,router_indices=Router.apply(hidden_states.bfloat16(),self.weight.bfloat16(),self.top_k)
         return router_logits, router_scores, router_indices
 
 
@@ -739,14 +627,17 @@ class Qwen4MoeTextSparseMoeBlock(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         batch_size, sequence_length, hidden_dim = hidden_states.shape
         hidden_states_reshaped = hidden_states.view(-1, hidden_dim)
-        shared_expert_output = self.shared_expert(hidden_states_reshaped)
-        _, routing_weights, selected_experts = self.gate(hidden_states_reshaped)
-        expert_output = self.experts(hidden_states_reshaped, selected_experts, routing_weights)
-
-        shared_expert_output = F.sigmoid(self.shared_expert_gate(hidden_states_reshaped)) * shared_expert_output
-
-        expert_output = expert_output + shared_expert_output
-        expert_output = expert_output.reshape(batch_size, sequence_length, hidden_dim)
+        import torch_npu
+        x=hidden_states_reshaped.bfloat16();shared=self.shared_expert
+        sg=shared.gate_proj(x);su=shared.up_proj(x)
+        sz=torch_npu.npu_swiglu(torch.cat([sg,su],dim=-1),dim=-1)
+        scale=self.shared_expert_gate(x).sigmoid()
+        sp=[F.linear(t.contiguous(),w.contiguous())*scale for t,w in zip(sz.chunk(4,-1),shared.down_proj.weight.chunk(4,1))]
+        logits,routing_weights,selected_experts=self.gate(x)
+        ep=self.experts(x,selected_experts,routing_weights).chunk(4,-1)
+        assert len(ep)==4 and ep[0].shape==sp[0].shape
+        pieces=[a+b for a,b in zip(ep,sp)]
+        expert_output=((pieces[0]+pieces[2])+(pieces[1]+pieces[3])).view(batch_size,sequence_length,hidden_dim)
         return expert_output
 
 
@@ -977,20 +868,15 @@ class Qwen4MoeTextPLELayer(nn.Module):
         conv_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
-        embeddings = self.ple_embedding(input_ids, cache, **kwargs)
-        key_normed = self.norm_key(self.key_proj(embeddings)).unflatten(-1, (self.hc_count, self.hidden_size))
-        value = self.value_proj(embeddings)
-        query_normed = self.norm_query(hidden_states).unflatten(-1, (self.hc_count, self.hidden_size))
-        gate = (key_normed * query_normed).sum(dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
-        gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
-        gated_value = torch.sigmoid(gate) * value.unsqueeze(-2)
-        gated_value_normed = self.norm_conv(gated_value.flatten(-2))
-        gated_value = gated_value.flatten(-2)
-        if conv_mask is not None:
-            gated_value = apply_mask_to_padding_states(gated_value, conv_mask)
-            gated_value_normed = apply_mask_to_padding_states(gated_value_normed, conv_mask)
-        output = gated_value + self._short_conv(gated_value_normed, cache, **kwargs)
-        return output
+        from q4_ple27 import ple
+        assert cache is None and hidden_states.shape[0]==1
+        if conv_mask is not None:assert bool(conv_mask.bool().all())
+        emb=self.ple_embedding(input_ids,cache,**kwargs).reshape(input_ids.numel(),-1).bfloat16()
+        x=hidden_states.reshape(emb.shape[0],-1).bfloat16().contiguous()
+        kv=F.linear(emb,torch.cat([self.key_proj.weight,self.value_proj.weight],0).bfloat16())
+        key,val=kv.split([x.shape[1],self.hidden_size],-1)
+        y=ple(key,val,x,self.norm_key.weight.bfloat16(),self.norm_query.weight.bfloat16(),self.norm_conv.weight.bfloat16(),self.conv1d.weight.squeeze(1).bfloat16().contiguous(),self.conv1d.dilation[0],self.norm_key.eps)
+        return y.view_as(hidden_states)
 
 
 @auto_docstring
@@ -1084,7 +970,11 @@ class Qwen4MoeTextRotaryEmbedding(nn.Module):
         # In contrast to other models, Qwen4MoeText has different position ids for the grids
         # So position_ids is broadcast to (3, bs, positions) and freqs has shape (3, bs, positions, dim // 2)
         position_ids = position_ids.expand(3, -1, -1)
-        freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
+        assert self.rope_type=='default' and self.inv_freq.numel()==32
+        base=float(self.config.rope_parameters['rope_theta'])
+        with torch.autocast('npu',enabled=False):
+            inv=1.0/(base**(torch.arange(0,self.inv_freq.numel()*2,2,dtype=torch.float32,device=x.device)/(self.inv_freq.numel()*2)))
+            freqs=position_ids[...,None].float()*inv
         cos = freqs.cos() * self.attention_scaling
         sin = freqs.sin() * self.attention_scaling
 
@@ -1436,59 +1326,32 @@ class Qwen4MoeTextAttention(nn.Module):
         cache: Cache | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        input_shape = hidden_states.shape[:-1]
-        hidden_shape = (*input_shape, -1, self.head_dim)
+        from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton,get_vectorcore_num
+        if self.layer_idx==3:
+            init_device_properties_triton()
+        assert cache is None and hidden_states.shape[0]==1
+        t=hidden_states.size(1);dev=hidden_states.device
+        assert self.head_dim==256 and self.config.num_attention_heads==16 and self.config.num_key_value_heads==2
+        x=hidden_states[0].bfloat16()
+        cos,sin=position_embeddings
+        rotary=torch.cat([cos.reshape(t,-1)[:,:32],sin.reshape(t,-1)[:,:32]],-1).bfloat16().contiguous()
+        from q4_sparse29 import select
+        pos=torch.arange(t,device=dev,dtype=torch.int32)
+        index=select(self.indexer,x,rotary)
+        qg=self.q_proj(x).chunk(4,-1);ks=self.k_proj(x).chunk(2,-1);vs=self.v_proj(x).chunk(2,-1)
+        parts=[]
+        for rank,w in enumerate(self.o_proj.weight.chunk(4,1)):
+            qkv=torch.cat([qg[rank],ks[rank//2],vs[rank//2]],dim=1).contiguous()
+            from q4_ple27 import project
+            from q4_attn27 import Attention
+            q,k,v,gate=project(qkv,self.q_norm.weight.bfloat16(),self.k_norm.weight.bfloat16(),rotary,pos,self.q_norm.eps)
+            q=q.view(t,4,256)
+            att=Attention.apply(q,k,v,index)
+            gated=att.reshape(t,-1)*torch.sigmoid(gate.reshape(t,-1))
+            parts.append(F.linear(gated,w.contiguous()))
+        output=(parts[0]+parts[2])+(parts[1]+parts[3])
+        return output.unsqueeze(0),None
 
-        query_states, gate = torch.chunk(
-            self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1
-        )
-        gate = gate.reshape(*input_shape, -1)
-
-        query_states = self.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
-        key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
-        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-
-        cos, sin = position_embeddings
-        query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
-
-        if cache is not None:
-            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
-
-        topk_indices = self.indexer(
-            hidden_states=hidden_states,
-            position_embeddings=position_embeddings,
-            attention_mask=attention_mask,
-            cache=cache,
-            **kwargs,
-        )
-
-        attention_mask = build_attention_mask_from_topk(
-            self.config,
-            topk_indices=topk_indices,
-            query_states=query_states,
-            kv_length=key_states.shape[-2],
-        )
-
-        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, eager_attention_forward
-        )
-
-        attn_output, attn_weights = attention_interface(
-            self,
-            query_states,
-            key_states,
-            value_states,
-            attention_mask,
-            dropout=0.0 if not self.training else self.attention_dropout,
-            scaling=self.scaling,
-            indices=topk_indices,
-            **kwargs,
-        )
-
-        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-        attn_output = attn_output * torch.sigmoid(gate)
-        attn_output = self.o_proj(attn_output)
-        return attn_output, attn_weights
 
 
 class Qwen4MoeTextGatedResidual(nn.Module):
@@ -1548,7 +1411,7 @@ class Qwen4MoeTextDecoderLayer(GradientCheckpointingLayer):
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         if self.ple is not None:
-            hidden_states = hidden_states + self.ple(hidden_states, ple_input_ids, cache, conv_mask=conv_mask, **kwargs)
+            hidden_states = self.ple(hidden_states, ple_input_ids, cache, conv_mask=conv_mask, **kwargs)
 
         hidden_states, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
         if self.layer_type == "linear_attention":
@@ -1925,6 +1788,10 @@ class Qwen4MoeVisionBlock(GradientCheckpointingLayer):
         cu_seqlens (`torch.Tensor`):
             Cumulative sequence lengths used for packed variable-length attention in Flash Attention kernels.
         """
+        _meta=kwargs.pop('q4_layout',None)
+        if _meta is not None:
+            from q4_vision19 import block
+            return block(self,hidden_states,_meta,False)
         hidden_states = hidden_states + self.attn(
             self.norm1(hidden_states),
             cu_seqlens=cu_seqlens,
@@ -1997,24 +1864,36 @@ class Qwen4MoeVisionModel(Qwen4MoePreTrainedModel):
         position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size, kwargs=kwargs)
         cu_seqlens, max_seqlen = get_vision_attention_seqlens(grid_thw, self.config, kwargs=kwargs)
 
+        import os as _os
+        if grid_thw is not None:
+            # Both image processors start with 8-bit RGB. Invert their 1:1 normalization,
+            # then apply identical FP32 centering before the BF16 patch projection.
+            rgb=((hidden_states.float()+1.0)*127.5).round()
+            hidden_states=((rgb-127.5)/127.5).bfloat16()
         hidden_states = self.patch_embed(hidden_states)
         pos_embeds = (self.pos_embed(interp_indices) * interp_weights[:, :, None]).sum(1)
+        from q4_vision19 import layout,interp,merge
+        _meta=None
+        if grid_thw is not None:
+            _meta=layout(grid_thw,hidden_states.device)
+            pos_embeds=interp(self.pos_embed,_meta)
         hidden_states = hidden_states + pos_embeds.to(hidden_states.dtype)
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         seq_len, _ = hidden_states.size()
         hidden_states = hidden_states.reshape(seq_len, -1)
 
-        for blk in self.blocks:
+        for layer_num,blk in enumerate(self.blocks):
             hidden_states = blk(
                 hidden_states,
+                q4_layout=_meta,
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
                 position_embeddings=position_embeddings,
                 **kwargs,
             )
 
-        merged_hidden_states = self.merger(hidden_states)
+        merged_hidden_states = merge(self.merger,hidden_states,False) if _meta is not None else self.merger(hidden_states)
 
         return BaseModelOutputWithPooling(
             last_hidden_state=hidden_states,
