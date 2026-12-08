@@ -874,7 +874,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             raise NotImplementedError(
                 "Ascend QSA GBSA attention needs the indexer metadata; call it through AscendQwen4ExpQSAAttention."
             )
-        return self._dispatch_qsa(
+        result = self._dispatch_qsa(
             layer,
             query,
             kv_cache,
@@ -884,6 +884,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             logical_positions,
             seq_lens,
         )
+
+        return result
 
     def _dispatch_qsa(
         self,
@@ -915,44 +917,20 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         key_cache, value_cache = kv_cache
         key_cache = canonicalize_singleton_dim_strides(key_cache)
         value_cache = canonicalize_singleton_dim_strides(value_cache)
-        if request_plan is None:
-            logger.info_once("QSA attention is using the CANN GBSA backend.")
-            cu_q = getattr(attn_metadata, "qsa_request_cu_q", None)
-            prepared = getattr(attn_metadata, "qsa_gbsa_metadata", None)
-            # Draft steps can keep an earlier top-k selection as positions advance.
-            # The per-row path recovers its residual length from the saved tail.
-            if getattr(layer.indexer, "skip_topk", False):
-                cu_q = None
-                prepared = None
-            result = qsa_gbsa_attention(
-                query[:num_tokens],
-                key_cache,
-                value_cache,
-                compact_indices,
-                attn_metadata.block_table,
-                token_to_req[:num_tokens],
-                logical_positions[:num_tokens],
-                seq_lens,
-                output[:num_tokens],
-                query_start_loc=cu_q,
-                max_query_len=max(attn_metadata.max_query_len, 1) if cu_q is not None else 1,
-                prepared_metadata=prepared,
-            )
-            if getattr(attn_metadata, "pcp_full_graph", False):
-                result.masked_fill_(logical_positions[:num_tokens, None, None] < 0, 0)
-            return result
-        return dispatch_qsa_attention(
-            query[:num_tokens],
-            key_cache,
-            value_cache,
-            compact_indices,
-            attn_metadata.block_table,
-            token_to_req[:num_tokens],
-            logical_positions[:num_tokens],
-            seq_lens,
-            output[:num_tokens],
-            request_plan,
+        from .gbsa import ordered_qsa
+        assert not getattr(attn_metadata, "pcp_full_graph", False)
+        is_fg = bool(
+            _qsa_full_graph_replay.get()
+            or getattr(attn_metadata, "qsa_graph_query_offsets", None) is not None
         )
+        result = ordered_qsa(
+            query[:num_tokens], key_cache, value_cache, compact_indices,
+            attn_metadata.block_table, token_to_req[:num_tokens],
+            logical_positions[:num_tokens], seq_lens, output[:num_tokens],
+            max_seq_len=getattr(attn_metadata, "max_seq_len", None),
+            is_full_graph=is_fg,
+        )
+        return result
 
     @staticmethod
     def update_graph_params(

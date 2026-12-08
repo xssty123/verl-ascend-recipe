@@ -248,51 +248,32 @@ class AscendTextGatedResidual(GatedResidual):
             raise ValueError("TextGatedResidual model input must be [tokens, C*H]")
         if self._textgr_gamma is None:
             raise RuntimeError("Prepare HC weights after checkpoint loading, before requests")
-        if self._can_mix_textgr_nz(hidden_states):
-            return self.mix_textgr_decomposed(hidden_states, use_nz=True, fuse_down_activation=True)
-        down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
+        if hidden_states.dtype != torch.bfloat16 or hidden_states.device != self._textgr_gamma.device:
+            raise RuntimeError("Expected colocated BF16 TextGR inputs")
+        groups = hidden_states.unflatten(-1, (self.hc_count, -1)).float()
+        normalized = groups * torch.rsqrt(groups.pow(2).mean(-1, keepdim=True) + self.config.rms_norm_eps)
+        normalized = (normalized.flatten(-2) * (1.0 + self._textgr_gamma)).to(hidden_states.dtype)
+        down = F.linear(normalized, self._merged_textgr_down())
+        low = self.config.hc_lowrank
+        act = F.silu(down[:, :low] / self.hc_count)
+        gates = torch.sigmoid(F.linear(act, self._textgr_up))
+        mixed = (gates * normalized).unflatten(-1, (self.hc_count, -1)).mean(-2)
+        inject = None
         if self.use_combine:
-            merged = down.weight.detach()
-            w_down = merged[: self.config.hc_lowrank]
-            w_gate = merged[self.config.hc_lowrank : self.config.hc_lowrank + self.hc_count]
-        else:
-            w_down = down.weight.detach()
-            w_gate = None
-        outputs = torch.ops.cann_ops_transformer.text_gated_residual(
-            hidden_states.unsqueeze(0),
-            w_down,
-            self.input_mix_weight_up.weight.detach(),
-            w_gate=w_gate,
-            channels=self.hc_count,
-            gamma=self._textgr_gamma,
-            eps=self.config.rms_norm_eps,
-            need_backward=False,
-        )
-        mixed = outputs[0]
-        injection = outputs[1].squeeze(0) if self.use_combine else None
-        return hidden_states, mixed.squeeze(0), injection
+            inject = 2 * torch.sigmoid(down[:, low : low + self.hc_count] / self.hc_count)
+        return hidden_states, mixed, inject
 
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
         if not getattr(self, "_textgr_enabled", True):
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
-        if self._can_mix_textgr_nz(hidden_states):
-            combine_norm = _hc_combine_final_norm_segmented if hidden_states.shape[0] >= 80 else _hc_combine_final_norm
-            combined, normalized = combine_norm(
-                hidden_states,
-                prev_block_output,
-                prev_injection,
-                self._textgr_gamma,
-                self.config.rms_norm_eps,
-                self.hc_count,
-            )
-            return self.mix_textgr_decomposed(combined, use_nz=True, normalized=normalized, fuse_down_activation=True)
         hidden_states = self.combine(hidden_states, prev_block_output, prev_injection)
         return self.mix(hidden_states)
 
     def combine(self, hidden_states, block_output, injection):
         if not getattr(self, "_textgr_enabled", True):
             return super().combine(hidden_states, block_output, injection)
-        return combine_final(hidden_states, block_output, injection, self.hc_count)
+        residual = block_output.unsqueeze(-2) * injection.unsqueeze(-1)
+        return hidden_states + residual.flatten(-2)
 
 
 def prepare_model_textgr_weights(model: torch.nn.Module) -> None:

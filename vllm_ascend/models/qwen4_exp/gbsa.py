@@ -134,3 +134,132 @@ def qsa_gbsa_attention(
 
 
 __all__ = ["qsa_gbsa_attention"]
+
+
+
+
+def _ordered_qsa_exact(query, key_cache, value_cache, compact_indices, block_table, token_to_req, logical_positions, seq_lens, output):
+    n, h, d = query.shape
+    if n == 0:
+        return output
+    kv = key_cache.shape[2]
+    m = h // kv
+    width = compact_indices.shape[1] - 3
+    offs = torch.arange(4, dtype=torch.int32, device=query.device)
+    for a in range(0, n, 128):
+        b = min(n, a + 128)
+        t = b - a
+        q_sl = query[a:b]
+        idx_sl = compact_indices[a:b]
+        r_sl = token_to_req[a:b]
+        lp_sl = logical_positions[a:b]
+        # Pad every tile with t < 16 (including tail tiles when n % 128 < 16, e.g. n = 129, 130)
+        # up to 16 rows so torch.bmm PV never enters Split-K on Ascend CANN (for any m=4/8/16).
+        if t < 16:
+            rep = (16 + t - 1) // t
+            q_sl = q_sl.repeat(rep, 1, 1)[:16].contiguous()
+            idx_sl = idx_sl.repeat(rep, 1)[:16].contiguous()
+            r_sl = r_sl.repeat(rep)[:16].contiguous()
+            lp_sl = lp_sl.repeat(rep)[:16].contiguous()
+            t_eff = 16
+        else:
+            t_eff = t
+        r = r_sl.long().clamp(0, len(seq_lens) - 1)
+        length = seq_lens.index_select(0, r).int()
+        end = torch.minimum(length, lp_sl.int() + 1).clamp(min=0)
+        idx = idx_sl.int()
+        groups = idx[:, :width]
+        tail_tok = idx[:, width:]
+        valid = (groups >= 0) & (groups < (end[:, None] // 4))
+        groups = torch.sort(torch.where(valid, groups, 2147483647), dim=-1).values
+        groups = groups.masked_fill(groups == 2147483647, -1)
+        ids = torch.cat(((groups.unsqueeze(-1) * 4 + offs).flatten(1), tail_tok), dim=-1)
+        mask = (ids >= 0) & (ids < end[:, None])
+        pos = ids.masked_fill(~mask, 0).long()
+        table = block_table.index_select(0, r)
+        page = table.gather(1, pos // 128).long().clamp(0, len(key_cache) - 1)
+        slot = pos % 128
+        def fetch(cache):
+            x = cache[page, slot].masked_fill(~mask[:, :, None, None], 0)
+            return x.transpose(1, 2).reshape(t_eff * kv, -1, d).float()
+        q = q_sl.reshape(t_eff * kv, m, d).float()
+        logits = torch.bmm(q, fetch(key_cache).transpose(1, 2)).view(t_eff, h, -1) * (d ** -0.5)
+        logits = logits.masked_fill(~mask[:, None, :], -torch.inf)
+        probs = logits.softmax(-1).masked_fill(~mask[:, None, :], 0).view(t_eff * kv, m, -1)
+        out = torch.bmm(probs, fetch(value_cache)).reshape(t_eff, h, d)
+        output[a:b].copy_(out[:t].to(query.dtype))
+    return output
+
+
+def _ordered_qsa_gbsa(query, key_cache, value_cache, compact_indices, block_table, token_to_req, logical_positions, seq_lens, output):
+    n = query.shape[0]
+    if n == 0:
+        return output
+    # prepare_qsa_gbsa_inputs inside qsa_gbsa_attention already sorts complete groups in Triton.
+    # Repeat n < 32 up to 32 rows so CANN GBSA never enters Split-K, keeping 100% bitwise equality
+    # across all dense tokens (logical_positions < 2048) between prefill/actor and decode/vllm.
+    if n >= 32:
+        return qsa_gbsa_attention(
+            query,
+            key_cache,
+            value_cache,
+            compact_indices,
+            block_table,
+            token_to_req,
+            logical_positions,
+            seq_lens,
+            output,
+        )
+    rep = (32 + n - 1) // n
+    q_p = query.repeat(rep, 1, 1)[:32].contiguous()
+    s_p = compact_indices.repeat(rep, 1)[:32].contiguous()
+    r_p = token_to_req.repeat(rep)[:32].contiguous()
+    p_p = logical_positions.repeat(rep)[:32].contiguous()
+    o_p = torch.empty_like(q_p)
+    qsa_gbsa_attention(q_p, key_cache, value_cache, s_p, block_table, r_p, p_p, seq_lens, o_p)
+    output.copy_(o_p[:n])
+    return output
+
+
+def ordered_qsa(query, key_cache, value_cache, compact_indices, block_table, token_to_req, logical_positions, seq_lens, output, max_seq_len=None, is_full_graph=False, **kwargs):
+    n = query.shape[0]
+    if n == 0:
+        return output
+    # During ACLGraph capture or FULL_DECODE_ONLY replay (seq_len <= 2048 guaranteed by model_runner),
+    # or when max_seq_len <= 2048, take the zero-sync CANN GBSA dense path directly.
+    if is_full_graph or (max_seq_len is not None and max_seq_len <= 2046):
+        return _ordered_qsa_gbsa(query, key_cache, value_cache, compact_indices, block_table, token_to_req, logical_positions, seq_lens, output)
+    sparse_mask = logical_positions >= 2048
+    if not bool(sparse_mask.any().item()):
+        return _ordered_qsa_gbsa(query, key_cache, value_cache, compact_indices, block_table, token_to_req, logical_positions, seq_lens, output)
+    dense_idx = (~sparse_mask).nonzero(as_tuple=False).flatten()
+    sparse_idx = sparse_mask.nonzero(as_tuple=False).flatten()
+    if dense_idx.numel() > 0:
+        o_d = torch.empty((dense_idx.numel(), query.shape[1], query.shape[2]), dtype=query.dtype, device=query.device)
+        _ordered_qsa_gbsa(
+            query.index_select(0, dense_idx),
+            key_cache,
+            value_cache,
+            compact_indices.index_select(0, dense_idx),
+            block_table,
+            token_to_req.index_select(0, dense_idx),
+            logical_positions.index_select(0, dense_idx),
+            seq_lens,
+            o_d,
+        )
+        output.index_copy_(0, dense_idx, o_d)
+    if sparse_idx.numel() > 0:
+        o_s = torch.empty((sparse_idx.numel(), query.shape[1], query.shape[2]), dtype=query.dtype, device=query.device)
+        _ordered_qsa_exact(
+            query.index_select(0, sparse_idx),
+            key_cache,
+            value_cache,
+            compact_indices.index_select(0, sparse_idx),
+            block_table,
+            token_to_req.index_select(0, sparse_idx),
+            logical_positions.index_select(0, sparse_idx),
+            seq_lens,
+            o_s,
+        )
+        output.index_copy_(0, sparse_idx, o_s)
+    return output
