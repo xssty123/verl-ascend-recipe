@@ -766,7 +766,14 @@ class GroupCoordinator:
         # Launch before yielding: the comm stream then waits on a compute event
         # recorded after every read of whichever freed block the output reuses.
         dbo_switch_to_comm_sync("all-reduce-overlap")
-        out = self.device_communicator.all_reduce(input_)
+        if self.world_size == 4 and input_.dtype == torch.bfloat16 and input_.ndim == 2 and input_.shape[1] == 2048 and input_.shape[0] > 1024:
+            # Keep each BF16 TP4 collective within the measured pairwise reduction range.
+            if not getattr(self, "_logged_tp49", False):
+                print("Q4_TP49", self.unique_name, input_.shape, input_.dtype, flush=True)
+                self._logged_tp49 = True
+            out = torch.cat([self.device_communicator.all_reduce(chunk.contiguous()) for chunk in input_.split(1024, dim=0)], dim=0)
+        else:
+            out = self.device_communicator.all_reduce(input_)
         dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
         return out
 

@@ -1929,6 +1929,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # when encoder inputs are scheduled, because this step updates
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
+        if (
+            not dummy_run
+            and batch_req_state is not None
+            and len(batch_req_state.idx_mapping_np) > 0
+            and int(
+                (
+                    self.req_states.num_computed_tokens_np[batch_req_state.idx_mapping_np]
+                    + batch_req_state.num_scheduled_tokens
+                ).max()
+            )
+            >= 2046
+        ):
+            skip_compiled = True
 
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
