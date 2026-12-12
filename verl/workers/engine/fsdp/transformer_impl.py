@@ -1364,6 +1364,9 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
         extra_args = {}
         if use_fused_kernels:
+            extra_args["calculate_entropy"] = tu.get_non_tensor_data(
+                data=micro_batch, key="calculate_entropy", default=False
+            )
             extra_args["temperature"] = temperature_item
             extra_args["return_dict"] = True
             if use_remove_padding:
@@ -1651,6 +1654,14 @@ class FSDPEngineWithLMHead(FSDPEngine):
         # actually, we should avoid assigning like this...
         micro_batch = micro_batch.to(get_device_id())
         model_inputs, output_args = self.prepare_model_inputs(micro_batch=micro_batch)
+        if self.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp"):
+            from q4_phase_gdn import actor_prompt_tokens, prefix_length
+            prompt_tokens = actor_prompt_tokens(micro_batch)
+            model_inputs["q4_phase_prefix"] = prefix_length(prompt_tokens)
+            model_inputs["q4_hc_prompt_tokens"] = prompt_tokens
+            if not getattr(self, "_q4_phase_reported", False):
+                print("Q4_ACTOR_PROMPT_CHUNK rows=", model_inputs["q4_phase_prefix"], flush=True)
+                self._q4_phase_reported = True
 
         # Honor mixed_precision.param_dtype resolved during FSDP setup. When dtype is fp32,
         # autocast is a no-op at best and a footgun at worst, so skip it entirely.

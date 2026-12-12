@@ -159,6 +159,8 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         Returns:
             grad_norm (float): Norm of gradients before clipping.
         """
+        from q4_policy_witness import record
+        record(self.module, "actor_before")
         assert self.optimizer_config.clip_grad is not None
 
         # getattr fallback: some subclasses (e.g. VeOmniEngine) bypass FSDPEngine.__init__.
@@ -186,4 +188,5 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             else:
                 self.optimizer.step()
 
+        record(self.module, "actor_after")
         return grad_norm.item()

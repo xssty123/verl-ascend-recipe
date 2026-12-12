@@ -23,3 +23,6 @@ def capture(old,current,mask,phase,ids=None,step=None):
     key=f'{phase}-{rank}-{uuid.uuid4().hex}.pt'
     torch.save(dict(phase=phase,step=step,rank=rank,rows=rows,total=total,bad=bad,peak=peak),root/key)
     print('Q4_EXACT',phase,step,rank,total,bad,peak,key,flush=True)
+    if bad and (root / "FAIL_ON_NONZERO").is_file():
+        raise RuntimeError(f"Saved {bad} bitwise differences during {phase} at {root / key}")
+

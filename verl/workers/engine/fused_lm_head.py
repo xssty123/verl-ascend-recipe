@@ -352,7 +352,8 @@ def fused_linear_cross_entropy_forward(
     head_spec: Optional[LMHeadPostprocessSpec] = None,
     dist_process_group: Optional[dist.ProcessGroup] = None,
     kernel_fn=None,
-) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+    calculate_entropy: bool = True,
+) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Unified engine entry point for model-agnostic ``linear_cross_entropy`` execution."""
     if kernel_fn is None:
         from verl.workers.kernel.linear_cross_entropy import linear_cross_entropy
@@ -376,7 +377,7 @@ def fused_linear_cross_entropy_forward(
 
     from q4_head27 import Score
     assert topk_labels is None and bias is None and effective_temperature==1.0 and effective_softcap is None
-    lp,ent=Score.apply(hidden_states,weight,target_labels)
+    lp, ent = Score.apply(hidden_states, weight, target_labels, calculate_entropy)
     return lp,None,ent
 
 
@@ -388,7 +389,8 @@ def _fsdp_lm_head_fused_forward(
     backend: str,
     topk_labels: Optional[torch.LongTensor] = None,
     head_spec: Optional[LMHeadPostprocessSpec] = None,
-) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+    calculate_entropy: bool = True,
+) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     validate_hf_lm_head_module(self)
     weight = self.weight
     bias = getattr(self, "bias", None)
@@ -411,6 +413,7 @@ def _fsdp_lm_head_fused_forward(
         bias=bias,
         topk_labels=topk_labels,
         head_spec=head_spec,
+        calculate_entropy=calculate_entropy,
     )
 
 
@@ -423,7 +426,8 @@ def fused_lm_head_forward(
     *,
     topk_labels: Optional[torch.LongTensor] = None,
     head_spec: Optional[LMHeadPostprocessSpec] = None,
-) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+    calculate_entropy: bool = True,
+) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Run fused LM-head projection inside an FSDP2 module's forward/backward lifecycle.
 
     Reading a separately sharded head's weight from its parent bypasses
@@ -431,7 +435,7 @@ def fused_lm_head_forward(
     separate entry point so ordinary ``lm_head(hidden_states)`` still returns
     logits and the head keeps its own FSDP communication group.
     """
-    args = (hidden_states, target_labels, temperature, backend, topk_labels, head_spec)
+    args = (hidden_states, target_labels, temperature, backend, topk_labels, head_spec, calculate_entropy)
     if isinstance(lm_head, FSDPModule):
         if not hasattr(lm_head, "_verl_fused_forward"):
             lm_head._verl_fused_forward = MethodType(_fsdp_lm_head_fused_forward, lm_head)
