@@ -537,9 +537,10 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
 
         from q4_gdn27 import gdn
         assert batch_size==1 and cache is None
-        core=gdn(mixed_qkv.transpose(1,2)[0].contiguous(),self.conv1d.weight.squeeze(1).t().contiguous(),a,b,z,self.A_log,self.dt_bias,self.norm.weight,self.layer_norm_epsilon,self.num_k_heads,self.num_v_heads,self.layer_idx)
-        parts=[F.linear(u.contiguous(),v.contiguous()) for u,v in zip(core.chunk(4,-1),self.out_proj.weight.chunk(4,1))]
-        return (parts[0]+parts[2])+(parts[1]+parts[3])
+        core=gdn(mixed_qkv.transpose(1,2)[0].contiguous(),self.conv1d.weight.squeeze(1).t().contiguous(),a,b,z,self.A_log,self.dt_bias,self.norm.weight,self.layer_norm_epsilon,self.num_k_heads,self.num_v_heads,self.layer_idx,kwargs.get("q4_phase_prefix",0))
+        parts = [F.linear(u.contiguous(), v.contiguous())
+                 for u, v in zip(core.chunk(4, -1), self.out_proj.weight.chunk(4, 1), strict=True)]
+        return (parts[0] + parts[2]) + (parts[1] + parts[3])
 
 
 class Qwen4MoeTextMLP(nn.Module):
@@ -1337,18 +1338,30 @@ class Qwen4MoeTextAttention(nn.Module):
         rotary=torch.cat([cos.reshape(t,-1)[:,:32],sin.reshape(t,-1)[:,:32]],-1).bfloat16().contiguous()
         from q4_sparse29 import select
         pos=torch.arange(t,device=dev,dtype=torch.int32)
-        index=select(self.indexer,x,rotary)
+        index = select(self.indexer, x, rotary, kwargs.get("q4_hc_prompt_tokens", 0))
         qg=self.q_proj(x).chunk(4,-1);ks=self.k_proj(x).chunk(2,-1);vs=self.v_proj(x).chunk(2,-1)
-        parts=[]
-        for rank,w in enumerate(self.o_proj.weight.chunk(4,1)):
-            qkv=torch.cat([qg[rank],ks[rank//2],vs[rank//2]],dim=1).contiguous()
-            from q4_ple27 import project
-            from q4_attn27 import Attention
-            q,k,v,gate=project(qkv,self.q_norm.weight.bfloat16(),self.k_norm.weight.bfloat16(),rotary,pos,self.q_norm.eps)
-            q=q.view(t,4,256)
-            att=Attention.apply(q,k,v,index)
-            gated=att.reshape(t,-1)*torch.sigmoid(gate.reshape(t,-1))
-            parts.append(F.linear(gated,w.contiguous()))
+        from q4_ple27 import project
+        from q4_attn27 import Attention
+        from q4_actor_dense_shards import DenseShards
+        queries, keys, values, gates = [], [], [], []
+        for rank in range(4):
+            qkv = torch.cat([qg[rank], ks[rank//2], vs[rank//2]], dim=1).contiguous()
+            q, k, v, gate = project(qkv, self.q_norm.weight.bfloat16(), self.k_norm.weight.bfloat16(),
+                                    rotary, pos, self.q_norm.eps)
+            queries.append(q.view(t, 4, 256))
+            keys.append(k)
+            values.append(v)
+            gates.append(gate)
+        if 256 <= t <= 2048:
+            outputs = DenseShards.apply(*queries, *keys, *values)
+        elif t > 2048 and kwargs.get("q4_hc_prompt_tokens", 0) <= 2048:
+            from q4_aligned_sparse_shards import AlignedSparseShards
+            outputs = AlignedSparseShards.apply(index, *queries, *keys, *values)
+        else:
+            prompt_prefix = kwargs.get("q4_hc_prompt_tokens", 0)
+            outputs = [Attention.apply(q, k, v, index, prompt_prefix) for q, k, v in zip(queries, keys, values, strict=True)]
+        parts = [F.linear(att.reshape(t, -1) * torch.sigmoid(gate.reshape(t, -1)), w.contiguous())
+                 for att, gate, w in zip(outputs, gates, self.o_proj.weight.chunk(4, 1), strict=True)]
         output=(parts[0]+parts[2])+(parts[1]+parts[3])
         return output.unsqueeze(0),None
 
@@ -1366,23 +1379,29 @@ class Qwen4MoeTextGatedResidual(nn.Module):
         self.block_inject_weight = nn.Linear(hc_hidden_size, self.hc_count, bias=False) if use_combine else None
 
     def forward(
-        self, hyper_input: torch.Tensor
+        self, hyper_input: torch.Tensor, prompt_prefix: int = 0
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         if hyper_input.shape[-1] != self.hc_count * self.hidden_size:
             raise ValueError(
                 f"Expected {self.hc_count * self.hidden_size} hyper-connection features, got {hyper_input.shape[-1]}."
             )
-        hyper_input_normed = self.hc_norm(hyper_input)
-        input_mix_weight = F.silu(self.input_mix_weight_down(hyper_input_normed) / self.hc_count)
-        input_mix_weight = torch.sigmoid(self.input_mix_weight_up(input_mix_weight))
-        input_mix_weight = input_mix_weight.unflatten(-1, (self.hc_count, self.hidden_size))
-        mixed_input = (input_mix_weight * hyper_input_normed.unflatten(-1, (self.hc_count, self.hidden_size))).mean(
-            dim=-2
-        )
-        if self.block_inject_weight is None:
-            return mixed_input
-        injection_weights = 2 * torch.sigmoid(self.block_inject_weight(hyper_input_normed) / self.hc_count)
-        return mixed_input, hyper_input, injection_weights
+        from cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual import text_gated_residual
+
+        # Keep the original residual for the skip path and preserve the gradient
+        # edges to the FSDP parameters through casts. No derived weight is cached.
+        rows = hyper_input.reshape(1, -1, self.hc_count * self.hidden_size).to(torch.bfloat16).contiguous()
+        gate = self.block_inject_weight
+        down = self.input_mix_weight_down.weight.to(rows.dtype).contiguous()
+        up = self.input_mix_weight_up.weight.to(rows.dtype).contiguous()
+        gate_weight = None if gate is None else gate.weight.to(rows.dtype).contiguous()
+        gamma = self.hc_norm.weight.float().contiguous()
+        from q4_textgr_backward import sequence_textgr
+        result = sequence_textgr(rows, down, up, gate_weight, gamma, self.hc_count, self.hc_norm.eps, cap=128, prompt_prefix=prompt_prefix)
+        leading = hyper_input.shape[:-1]
+        if gate is None:
+            return result.reshape(*leading, self.hidden_size)
+        mixed, inject = result
+        return mixed.reshape(*leading, self.hidden_size), hyper_input, inject.reshape(*leading, self.hc_count)
 
 
 class Qwen4MoeTextDecoderLayer(GradientCheckpointingLayer):
@@ -1413,7 +1432,7 @@ class Qwen4MoeTextDecoderLayer(GradientCheckpointingLayer):
         if self.ple is not None:
             hidden_states = self.ple(hidden_states, ple_input_ids, cache, conv_mask=conv_mask, **kwargs)
 
-        hidden_states, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
+        hidden_states, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states, kwargs.get("q4_hc_prompt_tokens", 0))
         if self.layer_type == "linear_attention":
             hidden_states = self.linear_attn(hidden_states, cache=cache, attention_mask=conv_mask, **kwargs)
         else:
@@ -1425,14 +1444,13 @@ class Qwen4MoeTextDecoderLayer(GradientCheckpointingLayer):
                 **kwargs,
             )
 
-        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
+        from q4_native_combine import combine
+        hidden_states = combine(hyper_input, hidden_states, injection_weights)
 
-        hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
+        hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states, kwargs.get("q4_hc_prompt_tokens", 0))
         hidden_states = self.mlp(hidden_states)
 
-        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
+        hidden_states = combine(hyper_input, hidden_states, injection_weights)
         return hidden_states
 
 
@@ -1536,7 +1554,7 @@ class Qwen4MoeTextModel(Qwen4MoePreTrainedModel):
                 **kwargs,
             )
 
-        hidden_states = self.hyper_connection_mixer(hidden_states)
+        hidden_states = self.hyper_connection_mixer(hidden_states, kwargs.get("q4_hc_prompt_tokens", 0))
 
         return MoeModelOutputWithPast(
             last_hidden_state=hidden_states,

@@ -155,8 +155,6 @@ class _ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         use_qk_l2norm_in_kernel=False,
         chunk_size=64,
     ):
-        from q4_gate40 import depth_var
-        ctx.depth=depth_var.get();ctx.raw_gate=g.detach().clone()
         g, o, A, final_state, q_rstd, k_rstd, q_hat, k_hat = _flash_gdn_fwd(
             q=q,
             k=k,

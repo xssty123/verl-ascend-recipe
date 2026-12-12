@@ -59,7 +59,15 @@ def dispatch_preprocess(
             :, local_experts_start_id:local_experts_end_id
         ]
         num_tokens_per_local_expert = num_global_tokens_per_local_expert.sum(axis=0)
-        global_indices = torch.repeat_interleave(expert_ids_per_ep_rank, num_global_tokens_per_local_expert.ravel())
+        received_tokens = sum(output_splits.tolist())
+        if received_tokens:
+            global_indices = torch.repeat_interleave(
+                expert_ids_per_ep_rank,
+                num_global_tokens_per_local_expert.ravel(),
+                output_size=received_tokens,
+            )
+        else:
+            global_indices = expert_ids_per_ep_rank.new_empty((0,))
         return (num_tokens_per_local_expert, global_indices), (input_split, output_splits)
 
     # [B*S, K] --> [E]

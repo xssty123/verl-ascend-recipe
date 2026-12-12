@@ -9,8 +9,11 @@ def ple(k,v,x,nk,nq,nc,w,dilation,eps):
         from vllm_ascend.ops.triton_ple import ple_conv_prefill
         y,n=ple_gate(k,v,x,nk,nq,nc,eps)
         buf=x.new_zeros((2,(w.size(1)-1)*dilation,x.size(1)))
-        cu=torch.tensor([0,t],device=x.device,dtype=torch.int32)
-        idx=torch.ones(1,dtype=torch.int32,device=x.device);init=torch.zeros(1,device=x.device,dtype=torch.bool)
+        from q4_actor_geometry import sequence
+        from q4_ple_state_flag import initial_flag
+        _, _, cu, _, ones = sequence(x.device, t)
+        idx = ones[:1]
+        init = initial_flag(x.device, torch.npu.current_stream(x.device).npu_stream)
         ple_conv_prefill(n,y,buf,w,idx,x,dilation=dilation,query_start_loc=cu,has_initial_states=init)
         return y
     def decompose(k,v,x,nk,nq,nc,w):
