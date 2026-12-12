@@ -28,6 +28,8 @@ def qsa_gbsa_attention(
     *,
     query_start_loc: torch.Tensor | None = None,
     max_query_len: int | None = None,
+    dense_only: bool = False,
+    packed_stable: bool = False,
 ) -> torch.Tensor:
     if key_cache.ndim != 4 or value_cache.ndim != 4:
         raise ValueError("QSA GBSA requires 4-D K/V caches")
@@ -84,7 +86,7 @@ def qsa_gbsa_attention(
         query_start_loc = torch.arange(query.shape[0] + 1, dtype=torch.int64, device=query.device)
 
     sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_qsa_gbsa_inputs(
-        compact_indices, logical_positions, seq_lens, token_to_req, block_table, num_kv_heads, query_start_loc
+        compact_indices, logical_positions, seq_lens, token_to_req, block_table, num_kv_heads, query_start_loc, dense_only=dense_only
     )
     common = dict(
         cu_seqlens_q=cu_q,
@@ -111,6 +113,9 @@ def qsa_gbsa_attention(
             max_seqlen_kv=int(logical_max_seqlen_kv),
             **common,
         )
+    if packed_stable:
+        from q4_gbsa_whole_rows import whole_rows
+        metadata = whole_rows(metadata)
     use_direct_output = output.is_contiguous() and hasattr(
         torch.ops._C_ascend, "npu_generic_block_sparse_attention_out"
     )
@@ -191,7 +196,7 @@ def _ordered_qsa_exact(query, key_cache, value_cache, compact_indices, block_tab
     return output
 
 
-def _ordered_qsa_gbsa(query, key_cache, value_cache, compact_indices, block_table, token_to_req, logical_positions, seq_lens, output):
+def _ordered_qsa_gbsa(query, key_cache, value_cache, compact_indices, block_table, token_to_req, logical_positions, seq_lens, output, dense_only=False):
     n = query.shape[0]
     if n == 0:
         return output
@@ -209,6 +214,7 @@ def _ordered_qsa_gbsa(query, key_cache, value_cache, compact_indices, block_tabl
             logical_positions,
             seq_lens,
             output,
+            dense_only=dense_only,
         )
     rep = (32 + n - 1) // n
     q_p = query.repeat(rep, 1, 1)[:32].contiguous()
@@ -216,50 +222,17 @@ def _ordered_qsa_gbsa(query, key_cache, value_cache, compact_indices, block_tabl
     r_p = token_to_req.repeat(rep)[:32].contiguous()
     p_p = logical_positions.repeat(rep)[:32].contiguous()
     o_p = torch.empty_like(q_p)
-    qsa_gbsa_attention(q_p, key_cache, value_cache, s_p, block_table, r_p, p_p, seq_lens, o_p)
+    qsa_gbsa_attention(q_p, key_cache, value_cache, s_p, block_table, r_p, p_p, seq_lens, o_p, dense_only=dense_only)
     output.copy_(o_p[:n])
     return output
 
 
 def ordered_qsa(query, key_cache, value_cache, compact_indices, block_table, token_to_req, logical_positions, seq_lens, output, max_seq_len=None, is_full_graph=False, **kwargs):
-    n = query.shape[0]
-    if n == 0:
-        return output
-    # During ACLGraph capture or FULL_DECODE_ONLY replay (seq_len <= 2048 guaranteed by model_runner),
-    # or when max_seq_len <= 2048, take the zero-sync CANN GBSA dense path directly.
-    if is_full_graph or (max_seq_len is not None and max_seq_len <= 2046):
-        return _ordered_qsa_gbsa(query, key_cache, value_cache, compact_indices, block_table, token_to_req, logical_positions, seq_lens, output)
-    sparse_mask = logical_positions >= 2048
-    if not bool(sparse_mask.any().item()):
-        return _ordered_qsa_gbsa(query, key_cache, value_cache, compact_indices, block_table, token_to_req, logical_positions, seq_lens, output)
-    dense_idx = (~sparse_mask).nonzero(as_tuple=False).flatten()
-    sparse_idx = sparse_mask.nonzero(as_tuple=False).flatten()
-    if dense_idx.numel() > 0:
-        o_d = torch.empty((dense_idx.numel(), query.shape[1], query.shape[2]), dtype=query.dtype, device=query.device)
-        _ordered_qsa_gbsa(
-            query.index_select(0, dense_idx),
-            key_cache,
-            value_cache,
-            compact_indices.index_select(0, dense_idx),
-            block_table,
-            token_to_req.index_select(0, dense_idx),
-            logical_positions.index_select(0, dense_idx),
-            seq_lens,
-            o_d,
-        )
-        output.index_copy_(0, dense_idx, o_d)
-    if sparse_idx.numel() > 0:
-        o_s = torch.empty((sparse_idx.numel(), query.shape[1], query.shape[2]), dtype=query.dtype, device=query.device)
-        _ordered_qsa_exact(
-            query.index_select(0, sparse_idx),
-            key_cache,
-            value_cache,
-            compact_indices.index_select(0, sparse_idx),
-            block_table,
-            token_to_req.index_select(0, sparse_idx),
-            logical_positions.index_select(0, sparse_idx),
-            seq_lens,
-            o_s,
-        )
-        output.index_copy_(0, sparse_idx, o_s)
+    from q4_sparse_attention import sparse_rows
+    has_sparse = is_full_graph or max_seq_len is None or max_seq_len > 2048
+    _ordered_qsa_gbsa(query, key_cache, value_cache, compact_indices, block_table,
+                      token_to_req, logical_positions, seq_lens, output, dense_only=has_sparse)
+    if has_sparse:
+        sparse_rows(query, key_cache, value_cache, compact_indices, block_table,
+                    token_to_req, logical_positions, seq_lens, output, compact=is_full_graph)
     return output

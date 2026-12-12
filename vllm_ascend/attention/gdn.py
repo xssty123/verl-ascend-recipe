@@ -1162,11 +1162,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 a_non_spec = a_non_spec[num_decode_tokens:]
                 b_non_spec = b_non_spec[num_decode_tokens:]
 
-            from q4_recurrent import q4_recur_prefill
-            core_attn_out_non_spec = q4_recur_prefill(
+            from q4_phase_gdn import packet_forward
+            core_attn_out_non_spec = packet_forward(
                 query_non_spec, key_non_spec, value_non_spec, a_non_spec, b_non_spec,
                 prefill_query_start_loc, prefill_state_indices, prefill_has_initial_state,
-                ssm_state, recurrent_fusion_kwargs, self,
+                ssm_state, recurrent_fusion_kwargs, self, getattr(attn_metadata, 'q4_recur_layout', None),
+                getattr(attn_metadata, 'q4_phase_plan', None),
             )
             if split_non_spec:
                 core_attn_out_non_spec = torch.cat(
